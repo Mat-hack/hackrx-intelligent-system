@@ -87,8 +87,17 @@ class DocumentProcessor:
                 raise ValueError(f"Unsupported file type: {file_extension}")
             
             # Download file
-            file_content = await download_file(url, self.settings.max_document_size_mb)
-            logger.info(f"Downloaded {len(file_content)} bytes")
+            # --- TEMPORARY HACK FOR LOCAL TESTING ---
+            if url.startswith("http"):
+                # Download file if it's a URL
+                file_content = await download_file(url, self.settings.max_document_size_mb)
+                logger.info(f"Downloaded {len(file_content)} bytes")
+            else:
+                # Read from local file if it's a path
+                logger.info(f"Reading local file: {url}")
+                with open(url, "rb") as f:
+                    file_content = f.read()
+            # --- END OF HACK ---
             
             # Process based on file type
             if file_extension == 'pdf':

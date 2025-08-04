@@ -175,7 +175,7 @@ class QueryProcessor:
         
         try:
             # Enhanced query analysis
-            query_analysis = await self._analyze_query_enhanced(question)
+            query_analysis = await self._analyze_query_with_llm(question)
             logger.debug(f"Enhanced analysis: {query_analysis.query_type.value}, confidence: {query_analysis.confidence}")
             
             # Smart content search with domain awareness
@@ -366,105 +366,166 @@ class QueryProcessor:
     
     def _apply_domain_expert_filtering(self, results: List[SearchResult], 
                                      query_analysis: QueryAnalysis, question: str) -> List[SearchResult]:
-        """Apply domain expert filtering with exclusion awareness"""
-        question_lower = question.lower()
-        
-        # Enhanced section priorities
-        section_priorities = {
-            QueryType.WAITING_PERIOD: {
-                "6.": 4.0,      # Waiting period section highest priority
-                "waiting": 3.0,
-                "period": 2.5,
-                "months": 2.0,
-                "days": 2.0,
-                "4.": 0.3,      # Coverage section much lower for waiting questions
-                "7.": 1.0       # Exclusion moderate
-            },
-            QueryType.COVERAGE_CHECK: {
-                "7.": 4.0,      # CRITICAL: Check exclusions FIRST for coverage questions
-                "exclusion": 3.5,
-                "excluded": 3.5,
-                "not covered": 3.5,
-                "4.": 3.0,      # Coverage section important but after exclusions
-                "covered": 2.5,
-                "coverage": 2.5,
-                "6.": 1.5       # Waiting period moderate
-            },
-            QueryType.EXCLUSIONS: {
-                "7.": 4.0,      # Exclusion section highest priority
-                "excluded": 3.5,
-                "exclusion": 3.5,
-                "not covered": 3.0,
-                "4.": 0.5,      # Coverage section very low
-                "6.": 1.0       # Waiting period low
-            }
-        }
-        
-        # Get priority mapping
-        priorities = section_priorities.get(query_analysis.query_type, {})
-        
-        # Score results with domain awareness
+        """
+        Apply domain expert filtering using semantic section types and keyword matching,
+        making the logic robust for documents with varying structures.
+        """
         scored_results = []
+        
+        # Extract key medical terms from the query for targeted boosting
+        medical_terms_in_query = query_analysis.entities.get("medical_terms", [])
+
         for result in results:
             text_lower = result.text.lower()
-            
-            # Base score
             score = result.score
             
-            # Apply section-based prioritization
-            for marker, boost in priorities.items():
-                if marker in text_lower:
-                    score += boost * 0.25  # 25% boost per priority level
+            # 1. Identify the semantic type of the current text chunk using our improved function
+            section_type = self._identify_section_type(result.text)
             
-            # CRITICAL: Special handling for coverage questions about specific topics
-            if query_analysis.query_type == QueryType.COVERAGE_CHECK:
-                # If asking about coverage and we find exclusion sections, boost heavily
-                if any(excl in text_lower for excl in self.exclusion_indicators):
-                    score += 2.0  # Major boost for exclusion context in coverage questions
-                
-                # If it's section 7.x (exclusions), boost even more
-                if "7." in text_lower and any(term in question_lower for term in ["cover", "covered"]):
-                    score += 3.0  # Massive boost for exclusion sections
-            
-            # Specific term boosting
-            if "maternity" in question_lower and "7.15" in result.text:
-                score += 4.0  # Critical boost for maternity exclusion
-            
-            if "cataract" in question_lower and "6.3" in result.text:
-                score += 3.0  # Boost for cataract waiting period
-            
-            if "pre-existing" in question_lower and "6.1" in result.text:
-                score += 3.0  # Boost for PED waiting period
+            # 2. Apply contextual boosts based on the question type and chunk's section type
+            # CRITICAL RULE: If asking about coverage, prioritize finding the relevant EXCLUSION clause.
+            # This is the most common way insurance policies are written.
+            if query_analysis.query_type == QueryType.COVERAGE_CHECK and section_type == "EXCLUSION":
+                score += 3.0  # Massive boost for finding a relevant exclusion for a coverage question
+
+            # General boost for chunks where the section type matches the query type
+            elif query_analysis.query_type.value.upper() == section_type:
+                 score += 1.5 # Strong boost for direct matches (e.g., waiting period question finds waiting period chunk)
+
+            # 3. Apply specific keyword-based boosts for higher relevance
+            # If the chunk contains the specific medical term from the question (e.g., "cataract"), it's highly relevant.
+            found_specific_term = False
+            for term in medical_terms_in_query:
+                if term in text_lower:
+                    score += 2.0  # Major boost if the specific condition/treatment is mentioned
+                    found_specific_term = True
+                    
+            # If we found the specific medical term inside an EXCLUSION chunk, it's almost certainly the answer.
+            if found_specific_term and section_type == "EXCLUSION":
+                score += 2.0 # Extra massive boost for finding the *exact* exclusion clause
             
             result.score = score
             scored_results.append(result)
-        
-        # Sort by enhanced score
+
+        # Sort by the new, enhanced score
         scored_results.sort(key=lambda x: x.score, reverse=True)
-        return scored_results[:10]  # Return top 10 for comprehensive context
+        
+        # Return the top N results which now have a much better relevance ranking
+        return scored_results[:10]
     
     def _identify_section_type(self, text: str) -> str:
-        """Identify the type of policy section"""
+        """
+        Identifies the type of policy section based on semantic keywords instead of hardcoded section numbers.
+        This makes the logic more robust for documents with different structures.
+        """
         text_lower = text.lower()
-        
-        if "7." in text and any(excl in text_lower for excl in self.exclusion_indicators):
+
+        # Define keywords for each section type to make identification more robust
+        waiting_period_keywords = ["waiting period", "wait for", "months before", "days before", "period of time"]
+        definition_keywords = ["definition", "means", "shall mean", "is defined as", "refers to"]
+
+        # Calculate how many keywords from each category appear in the text
+        exclusion_count = sum(1 for keyword in self.exclusion_indicators if keyword in text_lower)
+        inclusion_count = sum(1 for keyword in self.inclusion_indicators if keyword in text_lower)
+        waiting_count = sum(1 for keyword in waiting_period_keywords if keyword in text_lower)
+        definition_count = sum(1 for keyword in definition_keywords if keyword in text_lower)
+
+        # Use a prioritized check. Exclusions and waiting periods are often very distinct.
+        # A section is an EXCLUSION if it has at least 2 exclusion words and more exclusion than inclusion words.
+        if exclusion_count >= 2 and exclusion_count > inclusion_count:
             return "EXCLUSION"
-        elif "6." in text and ("waiting" in text_lower or "period" in text_lower):
+        
+        # A section is a WAITING_PERIOD if it contains specific waiting-related terms.
+        if waiting_count >= 1:
             return "WAITING_PERIOD"
-        elif "4." in text and "coverage" in text_lower:
+            
+        # A section is COVERAGE if it has at least 2 inclusion words and more inclusion than exclusion words.
+        if inclusion_count >= 2 and inclusion_count > exclusion_count:
             return "COVERAGE"
-        elif "3." in text:
+            
+        # A section is a DEFINITION if it contains at least 2 definition-related terms.
+        if definition_count >= 2:
             return "DEFINITION"
-        else:
-            return "GENERAL"
+
+        # If none of the above conditions are met, classify it as a general section.
+        return "GENERAL"
+
+    async def _analyze_query_with_llm(self, question: str) -> QueryAnalysis:
+        """
+        Analyzes a user query using a fast LLM (Groq) for robust classification and entity extraction.
+        Falls back to the regex-based method if the LLM call fails.
+        """
+        try:
+            # 1. Get a reference to the llm_handler
+            llm_handler = await get_llm_handler()
+            
+            # 2. Define the precise JSON output format and possible query types for the LLM
+            query_types_str = ", ".join([f'"{qt.value}"' for qt in QueryType])
+            json_schema = f"""{{
+  "query_type": "One of [{query_types_str}]",
+  "entities": {{
+    "medical_terms": ["list of specific medical conditions or treatments mentioned"],
+    "insurance_terms": ["list of specific insurance terms like 'premium' or 'deductible'"]
+  }},
+  "keywords": ["list of 5-7 most important keywords from the question"]
+}}"""
+
+            # 3. Create a precise system prompt for the LLM
+            system_prompt = f"""You are an expert at analyzing user questions about insurance policies. Your task is to classify the user's question and extract key entities. You must respond with a valid JSON object that strictly follows this schema:
+
+{json_schema}
+
+Analyze the user's question and provide ONLY the JSON output. Do not include any other text, explanation, or markdown formatting.
+"""
+
+            # 4. Call the fast LLM (Groq) with a low temperature for consistent classification
+            response = await llm_handler.generate_response(
+                prompt=question,
+                system_prompt=system_prompt,
+                preferred_provider=LLMProvider.GROQ,
+                temperature=0.0,
+                json_mode=True
+            )
+
+            if not response.success or not response.content:
+                raise ValueError("LLM analysis failed to produce content.")
+
+            # 5. Parse the LLM's JSON response
+            analysis_data = json.loads(response.content)
+
+            # Validate the response and create the QueryAnalysis object
+            query_type_str = analysis_data.get("query_type")
+            try:
+                query_type = QueryType(query_type_str)
+            except ValueError:
+                logger.warning(f"LLM returned invalid query_type: '{query_type_str}'. Defaulting to GENERAL.")
+                query_type = QueryType.GENERAL
+
+            entities = analysis_data.get("entities", {})
+            keywords = analysis_data.get("keywords", [])
+            intent = self._determine_intent_enhanced(question, query_type)
+            
+            return QueryAnalysis(
+                original_query=question,
+                query_type=query_type,
+                entities=entities,
+                intent=intent,
+                keywords=keywords,
+                confidence=0.9 # High confidence as it's LLM-based
+            )
+
+        except Exception as e:
+            logger.error(f"LLM-based query analysis failed: {e}. Falling back to regex method.")
+            # Fallback to the old, reliable regex method in case the LLM fails
+            return await self._analyze_query_enhanced(question)
     
     async def _generate_domain_expert_answer(self, question: str, query_analysis: QueryAnalysis,
-                                           relevant_chunks: List[SearchResult], 
-                                           processed_doc: ProcessedDocument) -> Tuple[str, str, float]:
-        """Generate answer with insurance domain expertise"""
+                                         relevant_chunks: List[SearchResult], 
+                                         processed_doc: ProcessedDocument) -> Tuple[str, str, float]:
+        """Generate answer with insurance domain expertise using generalized logic."""
         try:
-            # Organize context with clear section identification
-            context_parts = []
+            # 1. Organize context with clear section identification, including definitions
+            definition_contexts = []
             exclusion_contexts = []
             coverage_contexts = []
             waiting_contexts = []
@@ -477,7 +538,9 @@ class QueryProcessor:
                 formatted_context = f"{section_type} Context {i+1}{page_info}:\n{chunk.text}"
                 
                 # Categorize for proper ordering
-                if section_type == "EXCLUSION":
+                if section_type == "DEFINITION":
+                    definition_contexts.append(formatted_context)
+                elif section_type == "EXCLUSION":
                     exclusion_contexts.append(formatted_context)
                 elif section_type == "COVERAGE":
                     coverage_contexts.append(formatted_context)
@@ -486,52 +549,43 @@ class QueryProcessor:
                 else:
                     general_contexts.append(formatted_context)
             
-            # Order contexts by importance for the query type
+            # 2. Order contexts by importance for the query type (always lead with definitions)
             if query_analysis.query_type == QueryType.COVERAGE_CHECK:
-                # For coverage questions, show exclusions FIRST
-                all_contexts = exclusion_contexts + coverage_contexts + waiting_contexts + general_contexts
+                # For coverage questions, show exclusions FIRST after definitions
+                all_contexts = definition_contexts + exclusion_contexts + coverage_contexts + waiting_contexts + general_contexts
             elif query_analysis.query_type == QueryType.WAITING_PERIOD:
-                # For waiting period questions, show waiting periods first
-                all_contexts = waiting_contexts + coverage_contexts + exclusion_contexts + general_contexts
+                # For waiting period questions, show waiting periods first after definitions
+                all_contexts = definition_contexts + waiting_contexts + coverage_contexts + exclusion_contexts + general_contexts
             else:
                 # Default order
-                all_contexts = coverage_contexts + exclusion_contexts + waiting_contexts + general_contexts
+                all_contexts = definition_contexts + coverage_contexts + exclusion_contexts + waiting_contexts + general_contexts
             
             context = "\n\n".join(all_contexts)
             
-            # Create domain expert system prompt
-            system_prompt = f"""You are a senior insurance policy expert with 20+ years of experience analyzing insurance documents. Your expertise includes understanding the critical difference between what is COVERED vs what is EXCLUDED.
+            # 3. Create a more robust, generalized domain expert system prompt
+            system_prompt = f"""You are a senior insurance policy expert. Your task is to analyze the provided context from a policy document and answer the user's question with extreme accuracy.
 
-CRITICAL INSURANCE DOMAIN RULES:
+CRITICAL ANALYSIS RULES:
 
-1. EXCLUSION vs INCLUSION LOGIC:
-   - Section 7.x = EXCLUSIONS (what is NOT COVERED)
-   - Section 4.x = COVERAGE (what IS COVERED)  
-   - Section 6.x = WAITING PERIODS (time before coverage begins)
-   - If something appears in section 7.x with terms like "excluded", "not covered", "shall not cover" - it means the policy does NOT cover it
-   - EXCLUSION sections list what the insurance will NOT pay for
+1. **Prioritize Exclusions**: For any question about coverage (e.g., "is X covered?"), you MUST FIRST look for evidence in EXCLUSION contexts. If the item is mentioned as an exclusion, the answer is definitively "No," and you should cite the exclusion clause. Only if it is NOT in the exclusions should you look for it in COVERAGE contexts.
 
-2. FOR COVERAGE QUESTIONS:
-   - FIRST check if the item is in EXCLUSION contexts (section 7.x)
-   - If found in exclusions, the answer is "No, not covered" 
-   - Only if NOT in exclusions, then check coverage contexts
-   - Be absolutely clear about exclusions vs inclusions
+2. **Be Direct and Factual**:
+   - Start answers to yes/no questions with "Yes" or "No."
+   - Base your entire answer ONLY on the information provided in the context.
+   - Cite the relevant section type (e.g., "as stated in the EXCLUSION context...").
 
-3. ANSWER REQUIREMENTS:
-   - Give direct, unambiguous answers
-   - For yes/no questions, start with "Yes" or "No"
-   - Reference specific sections (e.g., "section 7.15", "section 6.1")
-   - If something is excluded, clearly state it is NOT covered
-   - If asking about maternity and section 7.15 appears, maternity is EXCLUDED
+3. **Handle Uncertainty (VERY IMPORTANT)**:
+   - If the provided context is ambiguous, contradictory, or does not contain the information needed to answer the question, you MUST state that the information is not available in the provided text.
+   - DO NOT make assumptions or try to guess the answer. It is better to say "I cannot determine from the context" than to give a wrong answer.
 
-4. CURRENT QUESTION TYPE: {query_analysis.query_type.value.upper()}
-   - Focus on {query_analysis.intent} information
-   - Prioritize accuracy over verbosity
-   - Be definitive when policy language is clear"""
+4. **Focus on the Goal**:
+   - The user's question type is: {query_analysis.query_type.value.upper()}
+   - The user's intent is: {query_analysis.intent}
+   - Prioritize accuracy and clarity over verbosity."""
 
-            # Create enhanced user prompt
+            # 4. Create an enhanced user prompt that is also generalized
             user_prompt = create_prompt_template(
-                """As a senior insurance expert, analyze this policy document and answer the question accurately.
+                """As a senior insurance expert, analyze this policy document context and answer the question accurately based on the rules provided.
 
 QUESTION: {question}
 
@@ -539,18 +593,17 @@ POLICY DOCUMENT CONTEXT (ordered by relevance):
 {context}
 
 EXPERT ANALYSIS INSTRUCTIONS:
-- For coverage questions: Check exclusions FIRST, then coverage
-- For waiting period questions: Look for specific time periods in section 6.x
-- If you see "section 7.x" with exclusion language, that item is NOT covered
-- Be direct and cite specific sections
-- Avoid contradictory statements within the same answer
+- Follow all CRITICAL ANALYSIS RULES provided to you.
+- For coverage questions, remember to check EXCLUSION contexts first.
+- For waiting period questions, look for specific time periods mentioned.
+- Be direct and do not include conversational fluff.
 
 PROVIDE A CLEAR, EXPERT ANSWER:""",
                 question=question,
                 context=context
             )
             
-            # Generate response with very low temperature for accuracy
+            # 5. Generate response (the rest of the function remains the same)
             llm_handler = await get_llm_handler()
             
             response = await llm_handler.generate_response(
@@ -608,49 +661,50 @@ PROVIDE A CLEAR, EXPERT ANSWER:""",
         return " | ".join(reasoning_parts)
     
     def _calculate_domain_confidence(self, relevant_chunks: List[SearchResult], 
-                                   llm_response, answer: str, query_analysis: QueryAnalysis) -> float:
-        """Calculate confidence with domain awareness"""
+                                     llm_response, answer: str, query_analysis: QueryAnalysis) -> float:
+        """Calculate confidence with generalized domain awareness."""
         confidence_factors = []
         
-        # Factor 1: Search result quality
+        # Factor 1: Search result quality (average score of retrieved chunks)
         if relevant_chunks:
-            avg_similarity = sum(chunk.score for chunk in relevant_chunks) / len(relevant_chunks)
+            # Normalize the score as our boosting can push it > 1.0
+            max_score = max(chunk.score for chunk in relevant_chunks) if relevant_chunks else 1.0
+            avg_similarity = sum(chunk.score for chunk in relevant_chunks) / len(relevant_chunks) / max(max_score, 1.0)
             confidence_factors.append(min(avg_similarity, 1.0))
         else:
             confidence_factors.append(0.0)
         
-        # Factor 2: Section type alignment
-        section_alignment = 1.0
+        # Factor 2: Section type alignment (did we find the right type of section?)
+        section_alignment = 0.8 # Start with a base score
         if query_analysis.query_type == QueryType.COVERAGE_CHECK:
-            # For coverage questions, check if we found exclusion contexts
-            has_exclusion_context = any(self._identify_section_type(chunk.text) == "EXCLUSION" 
-                                      for chunk in relevant_chunks[:3])
+            has_exclusion_context = any(self._identify_section_type(chunk.text) == "EXCLUSION" for chunk in relevant_chunks[:3])
             if has_exclusion_context:
                 section_alignment = 1.2  # Boost confidence when we found relevant exclusions
         confidence_factors.append(min(section_alignment, 1.0))
         
-        # Factor 3: Answer specificity and section references
+        # Factor 3: Answer specificity (does the answer sound confident and cite sources?)
         specificity_factor = 1.0
-        if "section" in answer.lower():
+        answer_lower = answer.lower()
+        if "as stated in the" in answer_lower or "according to the" in answer_lower:
             specificity_factor = 1.2
-        if any(ref in answer for ref in ["7.15", "6.1", "6.3", "4.1"]):
-            specificity_factor = 1.3
-        if "not covered" in answer.lower() and "7." in answer:
-            specificity_factor = 1.4  # High confidence for proper exclusion identification
+        if "not covered" in answer_lower and "exclusion" in answer_lower:
+            specificity_factor = 1.4 # High confidence for proper exclusion identification
         confidence_factors.append(min(specificity_factor, 1.0))
         
         # Factor 4: LLM success
         llm_factor = 1.0 if llm_response.success else 0.0
         confidence_factors.append(llm_factor)
         
-        # Factor 5: Answer clarity (penalize contradictions)
+        # Factor 5: Answer clarity (penalize contradictions or uncertainty)
         clarity_factor = 1.0
-        if "however" in answer.lower() and "not covered" in answer.lower():
-            clarity_factor = 0.6  # Reduce confidence for potential contradictions
+        if "however" in answer_lower and "not covered" in answer_lower:
+            clarity_factor = 0.7  # Reduce confidence for potential contradictions
+        if "not available in the provided text" in answer_lower:
+             clarity_factor = 0.5 # Lower confidence if the answer wasn't found
         confidence_factors.append(clarity_factor)
         
         # Calculate weighted average
-        weights = [0.3, 0.2, 0.25, 0.15, 0.1]
+        weights = [0.4, 0.2, 0.2, 0.1, 0.1]
         weighted_confidence = sum(factor * weight for factor, weight in zip(confidence_factors, weights))
         
         return min(max(weighted_confidence, 0.0), 1.0)
